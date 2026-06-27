@@ -1,0 +1,186 @@
+# Kong DB-less (declarative) config — the "use the production tool" variant of
+# the gateway. It does the same job as our hand-written Django gateway:
+#   * routes public path prefixes to the right service
+#   * validates JWTs (the `jwt` plugin) on protected routes
+#   * forwards the verified identity downstream as X-User-* headers
+#   * scrubs client-supplied identity headers (anti-spoofing)
+#   * rate-limits (global + a tighter login limit)
+#
+# Contrast with gateway/proxy/: here it's *configuration*, not code. The tradeoff
+# is that the "forward JWT claims as headers" step still needs a small Lua
+# function (post-function) because that's not built into OSS Kong's jwt plugin.
+_format_version: "3.0"
+
+# The jwt plugin looks up a credential by the token's `iss` claim (= "key"),
+# then verifies the HS256 signature with this secret. MUST match auth's
+# JWT_SIGNING_KEY (and JWT_ISSUER).
+consumers:
+  - username: ecommerce-users
+    jwt_secrets:
+      - key: ecommerce-auth
+        algorithm: HS256
+        secret: "dev-jwt-signing-key-shared-auth-and-gateway-CHANGE-IN-PROD"
+
+services:
+  - name: auth
+    url: http://auth:8000
+    routes:
+      # Tighter rate limit specifically on login (credential-stuffing defence).
+      - name: auth-login
+        paths: ["/api/auth/login"]
+        strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 10, policy: local }
+      - name: auth-public
+        paths: ["/api/auth/register", "/api/auth/refresh"]
+        strip_path: false
+      - name: auth-protected
+        paths: ["/api/auth/me", "/api/auth/profile"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { claims_to_verify: ["exp"] }
+          - name: post-function
+            config:
+              access:
+                - |
+                  local cjson = require "cjson.safe"
+                  local a = kong.request.get_header("authorization")
+                  local t = a and a:match("[Bb]earer%s+([^%s]+)")
+                  local p = t and t:match("^[^.]+%.([^.]+)")
+                  if p then
+                    p = p:gsub("-", "+"):gsub("_", "/")
+                    local m = #p % 4
+                    if m > 0 then p = p .. ("="):rep(4 - m) end
+                    local c = cjson.decode(ngx.decode_base64(p) or "")
+                    if c then
+                      kong.service.request.set_header("X-User-Id", tostring(c.user_id or ""))
+                      kong.service.request.set_header("X-User-Email", c.email or "")
+                      kong.service.request.set_header("X-User-Staff", tostring(c.is_staff == true))
+                    end
+                  end
+
+  - name: catalog
+    url: http://catalog:8000
+    routes:
+      # More specific path -> matches before the public catalog route. Requires
+      # a valid staff token; the Lua enforces is_staff (jwt plugin can't).
+      - name: catalog-admin
+        paths: ["/api/catalog/admin"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { claims_to_verify: ["exp"] }
+          - name: post-function
+            config:
+              access:
+                - |
+                  local cjson = require "cjson.safe"
+                  local a = kong.request.get_header("authorization")
+                  local t = a and a:match("[Bb]earer%s+([^%s]+)")
+                  local p = t and t:match("^[^.]+%.([^.]+)")
+                  local c
+                  if p then
+                    p = p:gsub("-", "+"):gsub("_", "/")
+                    local m = #p % 4
+                    if m > 0 then p = p .. ("="):rep(4 - m) end
+                    c = cjson.decode(ngx.decode_base64(p) or "")
+                  end
+                  if not (c and c.is_staff == true) then
+                    return kong.response.exit(403, { error = { status_code = 403, message = "Staff access required." } })
+                  end
+                  kong.service.request.set_header("X-User-Id", tostring(c.user_id or ""))
+                  kong.service.request.set_header("X-User-Email", c.email or "")
+                  kong.service.request.set_header("X-User-Staff", "true")
+      # Public browsing — no auth.
+      - name: catalog-public
+        paths: ["/api/catalog"]
+        strip_path: false
+
+  - name: cart
+    url: http://cart:8000
+    routes:
+      - name: cart
+        paths: ["/api/cart"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { claims_to_verify: ["exp"] }
+          - name: post-function
+            config:
+              access:
+                - |
+                  local cjson = require "cjson.safe"
+                  local a = kong.request.get_header("authorization")
+                  local t = a and a:match("[Bb]earer%s+([^%s]+)")
+                  local p = t and t:match("^[^.]+%.([^.]+)")
+                  if p then
+                    p = p:gsub("-", "+"):gsub("_", "/")
+                    local m = #p % 4
+                    if m > 0 then p = p .. ("="):rep(4 - m) end
+                    local c = cjson.decode(ngx.decode_base64(p) or "")
+                    if c then
+                      kong.service.request.set_header("X-User-Id", tostring(c.user_id or ""))
+                      kong.service.request.set_header("X-User-Email", c.email or "")
+                      kong.service.request.set_header("X-User-Staff", tostring(c.is_staff == true))
+                    end
+                  end
+
+  - name: order
+    url: http://order:8000
+    routes:
+      - name: orders
+        paths: ["/api/orders"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { claims_to_verify: ["exp"] }
+          - name: post-function
+            config:
+              access:
+                - |
+                  local cjson = require "cjson.safe"
+                  local a = kong.request.get_header("authorization")
+                  local t = a and a:match("[Bb]earer%s+([^%s]+)")
+                  local p = t and t:match("^[^.]+%.([^.]+)")
+                  if p then
+                    p = p:gsub("-", "+"):gsub("_", "/")
+                    local m = #p % 4
+                    if m > 0 then p = p .. ("="):rep(4 - m) end
+                    local c = cjson.decode(ngx.decode_base64(p) or "")
+                    if c then
+                      kong.service.request.set_header("X-User-Id", tostring(c.user_id or ""))
+                      kong.service.request.set_header("X-User-Email", c.email or "")
+                      kong.service.request.set_header("X-User-Staff", tostring(c.is_staff == true))
+                    end
+                  end
+
+  - name: payment
+    url: http://payment:8000
+    routes:
+      - name: payments
+        paths: ["/api/payments"]
+        strip_path: false
+        plugins:
+          - name: jwt
+            config: { claims_to_verify: ["exp"] }
+
+# Global plugins — apply to every route.
+plugins:
+  # Anti-spoofing: strip any identity headers a client tries to inject. Runs
+  # before the post-functions that set the verified values.
+  - name: request-transformer
+    config:
+      remove:
+        headers:
+          - X-User-Id
+          - X-User-Email
+          - X-User-Staff
+          - X-Internal-Key
+  # Broad per-IP rate limit (local policy = per-node counter; use redis policy
+  # for a shared limit across replicas).
+  - name: rate-limiting
+    config:
+      minute: 120
+      policy: local

@@ -1,0 +1,171 @@
+# Production-shaped base composition.
+#
+# Topology (database-per-service): every stateful service gets its OWN Postgres
+# instance with its own credentials. No service can reach another's database —
+# the only way to read another service's data is through its REST API.
+#
+# Trust boundary: ONLY the gateway publishes a host port (8000). Every other
+# service is reachable solely on the internal Docker network. See README.
+#
+# Dev conveniences (source mounts, --reload, host uid) live in
+# docker-compose.override.yml, which Compose merges in automatically.
+
+x-postgres-healthcheck: &postgres-healthcheck
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+    interval: 5s
+    timeout: 5s
+    retries: 10
+
+x-app-healthcheck: &app-healthcheck
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health/',timeout=3).status==200 else 1)"
+    interval: 10s
+    timeout: 5s
+    retries: 5
+    start_period: 40s
+
+services:
+  # ---------------------------------------------------------------- infra ---
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    ports:
+      # Management UI published for the tutorial demo. The AMQP port (5672) is
+      # internal-only.
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # --------------------------------------------------- per-service databases ---
+  auth-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: services/auth/.env
+    volumes: ["auth-db-data:/var/lib/postgresql/data"]
+    <<: *postgres-healthcheck
+
+  catalog-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: services/catalog/.env
+    volumes: ["catalog-db-data:/var/lib/postgresql/data"]
+    <<: *postgres-healthcheck
+
+  cart-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: services/cart/.env
+    volumes: ["cart-db-data:/var/lib/postgresql/data"]
+    <<: *postgres-healthcheck
+
+  order-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: services/order/.env
+    volumes: ["order-db-data:/var/lib/postgresql/data"]
+    <<: *postgres-healthcheck
+
+  payment-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: services/payment/.env
+    volumes: ["payment-db-data:/var/lib/postgresql/data"]
+    <<: *postgres-healthcheck
+
+  # ------------------------------------------------------------- services ---
+  auth:
+    build: ./services/auth
+    restart: unless-stopped
+    env_file: services/auth/.env
+    depends_on:
+      auth-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    <<: *app-healthcheck
+
+  catalog:
+    build: ./services/catalog
+    restart: unless-stopped
+    env_file: services/catalog/.env
+    depends_on:
+      catalog-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    <<: *app-healthcheck
+
+  cart:
+    build: ./services/cart
+    restart: unless-stopped
+    env_file: services/cart/.env
+    depends_on:
+      cart-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    <<: *app-healthcheck
+
+  order:
+    build: ./services/order
+    restart: unless-stopped
+    env_file: services/order/.env
+    depends_on:
+      order-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    <<: *app-healthcheck
+
+  # Celery worker: consumes order.created / payment.succeeded and runs the
+  # post-checkout workflow (stock decrement, confirmation, notification).
+  order-worker:
+    # Reuse the order service's image — same code, different command.
+    image: microservice-e-commerce-order
+    restart: unless-stopped
+    env_file: services/order/.env
+    # The web `order` service owns migrations; the worker must not race it.
+    environment:
+      SKIP_MIGRATE: "true"
+    command: ["celery", "-A", "config", "worker", "--loglevel=info", "--concurrency=2"]
+    depends_on:
+      order-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+
+  payment:
+    build: ./services/payment
+    restart: unless-stopped
+    env_file: services/payment/.env
+    depends_on:
+      payment-db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    <<: *app-healthcheck
+
+  # The single public entry point — the only service with a published port.
+  gateway:
+    build: ./gateway
+    restart: unless-stopped
+    env_file: gateway/.env
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis: {condition: service_healthy}
+    <<: *app-healthcheck
+
+volumes:
+  auth-db-data:
+  catalog-db-data:
+  cart-db-data:
+  order-db-data:
+  payment-db-data:

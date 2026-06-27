@@ -1,0 +1,22 @@
+# Shared lint/format config for the whole mono-repo. One ruff config keeps
+# style consistent across every service (and is easy to explain on camera).
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["**/migrations/*"]
+
+[tool.ruff.lint]
+# A pragmatic, well-understood rule set — not the kitchen sink.
+select = ["E", "F", "I", "UP", "B", "C4", "DJ"]
+ignore = [
+    "E501",  # line length is handled by the formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/settings/*.py" = ["F403", "F405"]  # `from .base import *` is intentional
+
+[tool.mypy]
+python_version = "3.12"
+# Types are advisory at service boundaries only for the MVP; keep it lenient.
+ignore_missing_imports = true
+check_untyped_defs = true

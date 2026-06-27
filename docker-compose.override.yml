@@ -1,0 +1,63 @@
+# Development overrides — merged automatically by `docker compose`.
+#
+# Why a separate file: the base compose is production-shaped (non-root, gunicorn,
+# code baked into the image). This override layers on dev conveniences without
+# polluting the prod definition:
+#   * source is bind-mounted so edits hot-reload (gunicorn --reload)
+#   * containers run as the host user so files they generate (e.g. new
+#     migrations) are owned by you on the host, not root.
+#
+# Set UID/GID in your shell if they aren't 1000 (most single-user Linux is):
+#   export UID GID
+x-dev-app: &dev-app
+  user: "${UID:-1000}:${GID:-1000}"
+  command:
+    - gunicorn
+    - config.wsgi:application
+    - --bind
+    - 0.0.0.0:8000
+    - --workers
+    - "2"
+    - --reload
+
+services:
+  # Dev-only: publish each service so its Swagger UI / browsable API is
+  # reachable directly in a browser. In prod only the gateway is public.
+  #   auth     http://localhost:8001/api/docs/
+  #   catalog  http://localhost:8002/api/docs/
+  #   cart     http://localhost:8003/api/docs/
+  #   order    http://localhost:8004/api/docs/
+  #   payment  http://localhost:8005/api/docs/
+  auth:
+    <<: *dev-app
+    volumes: ["./services/auth:/app"]
+    ports: ["8001:8000"]
+
+  catalog:
+    <<: *dev-app
+    volumes: ["./services/catalog:/app"]
+    ports: ["8002:8000"]
+
+  cart:
+    <<: *dev-app
+    volumes: ["./services/cart:/app"]
+    ports: ["8003:8000"]
+
+  order:
+    <<: *dev-app
+    volumes: ["./services/order:/app"]
+    ports: ["8004:8000"]
+
+  payment:
+    <<: *dev-app
+    volumes: ["./services/payment:/app"]
+    ports: ["8005:8000"]
+
+  gateway:
+    <<: *dev-app
+    volumes: ["./gateway:/app"]
+
+  # Worker keeps its celery command (no --reload); just mount source + host uid.
+  order-worker:
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes: ["./services/order:/app"]
